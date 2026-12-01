@@ -19,7 +19,6 @@ permissions:
 env:
   ROUND: ${{ inputs.round_id }}
   CANDIDATE: ${{ inputs.candidate_sha }}
-  IMAGE: ghcr.io/okfred/play-pdf
 
 jobs:
   test:
@@ -54,159 +53,100 @@ jobs:
     needs: test
     runs-on: ubuntu-24.04
     timeout-minutes: 35
-    permissions:
-      contents: read
-      packages: write
+    env:
+      RECIPIENT: ${{ vars.PLAY_PDF_OCI_RECIPIENT }}
+      DISTRIBUTION_IMAGE: ${{ vars.PLAY_PDF_DISTRIBUTION_IMAGE }}
     outputs:
-      ref: ${{ steps.publish.outputs.ref }}
+      ref: ${{ steps.seal.outputs.ref }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           ref: ${{ inputs.candidate_sha }}
+          fetch-depth: 0
           persist-credentials: false
-      - name: Build the committed Docker context before opening registry credentials
+      - name: Validate the private distribution configuration
         run: |
           set -euo pipefail
+          [[ "$RECIPIENT" =~ ^age1[0-9a-z]{58}$ ]]
+          [[ "$DISTRIBUTION_IMAGE" =~ ^127\.0\.0\.1:([1-9][0-9]{0,4})/one-dev/play-pdf$ ]]
+          (( BASH_REMATCH[1] <= 65535 ))
           test "$(git rev-parse HEAD)" = "$CANDIDATE"
-          if ! command -v skopeo >/dev/null; then
-            sudo apt-get update -qq
-            sudo apt-get install -y --no-install-recommends skopeo
-          fi
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends age skopeo
+      - name: Build one OCI archive from the committed source
+        run: |
+          set -euo pipefail
           docker buildx create --driver docker-container --use
           git archive "$CANDIDATE" | docker buildx build --platform linux/amd64 --provenance=false --sbom=false \
             --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
             --label "org.opencontainers.image.revision=$CANDIDATE" \
             --output "type=oci,oci-mediatypes=true,dest=$RUNNER_TEMP/image.oci.tar" -
-      - name: Publish the tested revision to its private package
-        id: publish
-        env:
-          GH_TOKEN: ${{ github.token }}
+          skopeo inspect --raw "oci-archive:$RUNNER_TEMP/image.oci.tar" > "$RUNNER_TEMP/manifest.json"
+          sha256sum "$RUNNER_TEMP/manifest.json" | cut -d' ' -f1 > "$RUNNER_TEMP/manifest.sha256"
+      - name: Run container acceptance against the exact digest on loopback
         run: |
           set -euo pipefail
-          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/test/$ROUND" --jq .object.sha)" = "$CANDIDATE"
-          # GitHub creates new container packages as private. Reject a package whose visibility changed.
-          package="$GITHUB_API_URL/users/$GITHUB_REPOSITORY_OWNER/packages/container/play-pdf"
-          status=$(curl -sS -o "$RUNNER_TEMP/package.json" -w '%{http_code}' \
-            -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" "$package")
-          case "$status" in
-            200) jq -e '.visibility == "private"' "$RUNNER_TEMP/package.json" >/dev/null ;;
-            404) ;;
-            *) echo "Package lookup returned HTTP $status" >&2; exit 1 ;;
-          esac
-          export DOCKER_CONFIG="$RUNNER_TEMP/registry-auth"
-          mkdir -m 700 -p "$DOCKER_CONFIG"
-          trap 'docker logout ghcr.io >/dev/null 2>&1 || true' EXIT
-          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          tag="$IMAGE:$CANDIDATE-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
-          archive="oci-archive:$RUNNER_TEMP/image.oci.tar"
-          skopeo copy --all --preserve-digests --authfile "$DOCKER_CONFIG/config.json" \
-            --digestfile "$RUNNER_TEMP/pushed.digest" "$archive" "docker://$tag"
-          digest=$(cat "$RUNNER_TEMP/pushed.digest")
-          [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
-          actual=$(skopeo inspect --raw --authfile "$DOCKER_CONFIG/config.json" "docker://$IMAGE@$digest" | sha256sum | cut -d' ' -f1)
-          test "sha256:$actual" = "$digest"
-          echo "ref=$IMAGE@$digest" >> "$GITHUB_OUTPUT"
-
-  smoke:
-    needs: image
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    permissions:
-      contents: read
-      packages: read
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          ref: ${{ inputs.candidate_sha }}
-          persist-credentials: false
-      - name: Pull the published image by digest
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RELEASE_IMAGE: ${{ needs.image.outputs.ref }}
-        run: |
-          set -euo pipefail
-          export DOCKER_CONFIG="$RUNNER_TEMP/registry-auth"
-          mkdir -m 700 -p "$DOCKER_CONFIG"
-          trap 'docker logout ghcr.io >/dev/null 2>&1 || true' EXIT
-          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          docker pull "$RELEASE_IMAGE"
-          test "$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$RELEASE_IMAGE")" = "$CANDIDATE"
-      - name: Run the application's container acceptance tests
-        env:
-          RELEASE_IMAGE: ${{ needs.image.outputs.ref }}
-        run: bash tests/docker-smoke.sh "$RELEASE_IMAGE"
-
-  manifest:
-    needs: [image, smoke]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 25
-    permissions:
-      contents: read
-      packages: read
-    env:
-      RELEASE_IMAGE: ${{ needs.image.outputs.ref }}
-      RECIPIENT: ${{ vars.PLAY_PDF_OCI_RECIPIENT }}
-      DISTRIBUTION_IMAGE: ${{ vars.PLAY_PDF_DISTRIBUTION_IMAGE }}
-    steps:
-      - name: Resolve the distribution image
-        id: destination
-        run: |
-          set -euo pipefail
-          [[ "$RELEASE_IMAGE" =~ ^ghcr\.io/okfred/play-pdf@sha256:[a-f0-9]{64}$ ]]
-          if [[ -n "$RECIPIENT" ]]; then
-            [[ "$RECIPIENT" =~ ^age1[0-9a-z]{58}$ ]]
-          fi
-          if [[ -n "$DISTRIBUTION_IMAGE" ]]; then
-            test -n "$RECIPIENT"
-            # The private importer runs a loopback registry on the deployment host.
-            [[ "$DISTRIBUTION_IMAGE" =~ ^127\.0\.0\.1:([1-9][0-9]{0,4})/one-dev/play-pdf$ ]]
-            (( BASH_REMATCH[1] <= 65535 ))
-            ref="$DISTRIBUTION_IMAGE@${RELEASE_IMAGE##*@}"
+          registry=registry@sha256:46faa9a1ae6813194b53921a370f2f4f8c5e1aae228a89bceafef5847a6a3278
+          docker run -d --name play-pdf-ci-registry --publish 127.0.0.1::5000 "$registry" >/dev/null
+          trap 'docker rm -f play-pdf-ci-registry >/dev/null' EXIT
+          endpoint=$(docker port play-pdf-ci-registry 5000/tcp)
+          [[ "$endpoint" =~ ^127\.0\.0\.1:[0-9]+$ ]]
+          curl -fsS --retry 8 --retry-connrefused "http://$endpoint/v2/" >/dev/null
+          digest="sha256:$(cat "$RUNNER_TEMP/manifest.sha256")"
+          name="$endpoint/one-dev/play-pdf"
+          skopeo copy --all --preserve-digests --dest-tls-verify=false \
+            "oci-archive:$RUNNER_TEMP/image.oci.tar" "docker://$name:$CANDIDATE"
+          received=$(skopeo inspect --raw --tls-verify=false "docker://$name@$digest" | sha256sum | cut -d' ' -f1)
+          test "sha256:$received" = "$digest"
+          docker pull "$name@$digest"
+          test "$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$name@$digest")" = "$CANDIDATE"
+          # Use the default branch's reviewed host-side script. The initial release predates its merge.
+          if git cat-file -e "$GITHUB_SHA:tests/docker-smoke.sh" 2>/dev/null; then
+            git show "$GITHUB_SHA:tests/docker-smoke.sh" > "$RUNNER_TEMP/play-pdf-smoke.sh"
           else
-            ref="$RELEASE_IMAGE"
+            git cat-file blob 86a8c517095470db7a4a7810df528f54309fcdff > "$RUNNER_TEMP/play-pdf-smoke.sh"
           fi
-          echo "ref=$ref" >> "$GITHUB_OUTPUT"
-      - name: Encrypt a digest-preserving OCI archive for the configured recipient
-        if: env.RECIPIENT != ''
-        env:
-          GH_TOKEN: ${{ github.token }}
-          DESTINATION: ${{ steps.destination.outputs.ref }}
+          (cd "$RUNNER_TEMP" && bash ./play-pdf-smoke.sh "$name@$digest")
+      - name: Encrypt the validated archive for the distribution host
+        id: seal
         run: |
           set -euo pipefail
           umask 077
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends age skopeo
-          transfer="$RUNNER_TEMP/transfer"
-          mkdir -p "$transfer"
-          auth="$RUNNER_TEMP/transfer-auth.json"
-          archive="$RUNNER_TEMP/transfer.oci.tar"
-          trap 'rm -f "$auth" "$archive"' EXIT
-          printf '%s' "$GH_TOKEN" | skopeo login --authfile "$auth" -u "$GITHUB_ACTOR" --password-stdin ghcr.io
-          digest=${RELEASE_IMAGE##*@}
-          skopeo copy --all --preserve-digests --authfile "$auth" "docker://$RELEASE_IMAGE" "oci-archive:$archive:play-pdf"
-          sum=$(skopeo inspect --raw "oci-archive:$archive:play-pdf" | sha256sum | cut -d' ' -f1)
-          test "sha256:$sum" = "$digest"
+          archive="$RUNNER_TEMP/image.oci.tar"
+          transfer="$RUNNER_TEMP/play-pdf-transfer"
+          mkdir "$transfer"
+          sum=$(skopeo inspect --raw "oci-archive:$archive" | sha256sum | cut -d' ' -f1)
+          test "$sum" = "$(cat "$RUNNER_TEMP/manifest.sha256")"
+          digest="sha256:$sum"
+          destination="$DISTRIBUTION_IMAGE@$digest"
           age --encrypt --recipient "$RECIPIENT" --output "$transfer/image.oci.tar.age" "$archive"
           encrypted=$(sha256sum "$transfer/image.oci.tar.age" | cut -d' ' -f1)
           jq -n --arg s "$CANDIDATE" --arg r "$ROUND" --arg d "$digest" --arg e "$encrypted" \
-            --arg src "$RELEASE_IMAGE" --arg dest "$DESTINATION" \
+            --arg src "oci-archive:play-pdf@$digest" --arg dest "$destination" \
             '{source_sha:$s,round_id:$r,image_digest:$d,encrypted_sha256:$e,source_image:$src,distribution_image:$dest}' \
             > "$transfer/transfer.json"
+          echo "ref=$destination" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
-        if: env.RECIPIENT != ''
         with:
           name: play-pdf-encrypted-oci
           path: |
-            ${{ runner.temp }}/transfer/image.oci.tar.age
-            ${{ runner.temp }}/transfer/transfer.json
+            ${{ runner.temp }}/play-pdf-transfer/image.oci.tar.age
+            ${{ runner.temp }}/play-pdf-transfer/transfer.json
           if-no-files-found: error
           compression-level: 0
+
+  manifest:
+    needs: image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
       - name: Check the current test branch and record the immutable image
         env:
           GH_TOKEN: ${{ github.token }}
-          DESTINATION: ${{ steps.destination.outputs.ref }}
+          DESTINATION: ${{ needs.image.outputs.ref }}
         run: |
           set -euo pipefail
+          [[ "$DESTINATION" =~ ^127\.0\.0\.1:[0-9]+/one-dev/play-pdf@sha256:[a-f0-9]{64}$ ]]
           test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/test/$ROUND" --jq .object.sha)" = "$CANDIDATE"
           jq -n --arg sha "$CANDIDATE" --arg round "$ROUND" --arg image "$DESTINATION" \
             '{sha:$sha, round_id:$round, targets:{test:$image, beta:$image, production:$image}}' \
