@@ -41,6 +41,8 @@ describe("POST /api/print-pdf", () => {
         const pdf = Buffer.from(await response.arrayBuffer());
         expect(pdf.subarray(0, 5).toString()).toBe("%PDF-");
         expect(pdf.subarray(-16).toString()).toContain("%%EOF");
-        fs.writeFileSync(process.env.PLAY_PDF_OUTPUT || path.join(__dirname, "output.pdf"), pdf);
+        const output = process.env.PLAY_PDF_OUTPUT || path.join(__dirname, "../test-results/pilot.pdf");
+        fs.mkdirSync(path.dirname(output), { recursive: true });
+        fs.writeFileSync(output, pdf);
     }, 60000);
 });
