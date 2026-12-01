@@ -1,56 +1,46 @@
 import fs from "fs";
 import path from "path";
 import { spawn, ChildProcess } from "child_process";
-import treeKill from "tree-kill";
-let serverProcess: ChildProcess | undefined;
 
-beforeAll((done) => {
-    serverProcess = spawn("pnpm", ["run", "dev"], {
-        cwd: path.resolve(__dirname, ".."),
-        shell: true,
+const port = process.env.PORT || "3000";
+const base = `http://127.0.0.1:${port}`;
+let server: ChildProcess;
+
+beforeAll(async () => {
+    server = spawn(process.execPath, [path.join(__dirname, "../dist/index.js")], {
+        env: { ...process.env, PORT: port },
         stdio: "inherit",
     });
-    // 等待服务启动，建议实际项目用更健壮的端口探测
-    setTimeout(done, 6000);
+    const deadline = Date.now() + 15000;
+    while (Date.now() < deadline) {
+        if (server.exitCode !== null) {
+            throw new Error(`PDF service exited with code ${server.exitCode}`);
+        }
+        const doc = await fetch(base + "/doc.json", { signal: AbortSignal.timeout(1000) }).catch(() => null);
+        if (doc?.ok) {
+            const spec = await doc.json() as { info?: { title?: string } };
+            if (spec.info?.title === "Play PDF API") return;
+        }
+        await new Promise(resolve => setTimeout(resolve, 150));
+    }
+    throw new Error("PDF service did not become ready");
 }, 20000);
 
-afterAll(() => {
-    if (serverProcess && serverProcess.pid) {
-        treeKill(serverProcess.pid, 'SIGKILL');
-    }
-});
+afterAll(() => { server?.kill(); });
 
 describe("POST /api/print-pdf", () => {
-    it("should return a PDF file", async () => {
-        const url = "http://localhost:3000/api/print-pdf";
-        const data = {
-            url: "https://163.com", // 使用更可靠的测试页面
-            storageState: {}, // 可根据实际情况填写
-        };
-        const outputPath = path.join(__dirname, "output.pdf");
-        let response;
-        try {
-            const controller = new AbortController();
-            const timeout = setTimeout(() => controller.abort(), 60000);
-            response = await fetch(url, {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify(data),
-                signal: controller.signal,
-            });
-            clearTimeout(timeout);
-        } catch (err) {
-            if (err && typeof err === "object" && "message" in err) {
-                throw new Error("请求超时或失败: " + (err as any).message);
-            } else {
-                throw new Error("请求超时或失败: " + String(err));
-            }
-        }
+    it("renders a local HTML fixture as a PDF", async () => {
+        const response = await fetch(base + "/api/print-pdf", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ html: "<h1>One Dev pilot PDF</h1>", useA4: true }),
+            signal: AbortSignal.timeout(55000),
+        });
         expect(response.status).toBe(200);
         expect(response.headers.get("content-type")).toBe("application/pdf");
-        const buffer = Buffer.from(await response.arrayBuffer());
-        fs.writeFileSync(outputPath, buffer);
-        const stats = fs.statSync(outputPath);
-        expect(stats.size).toBeGreaterThan(0);
+        const pdf = Buffer.from(await response.arrayBuffer());
+        expect(pdf.subarray(0, 5).toString()).toBe("%PDF-");
+        expect(pdf.subarray(-16).toString()).toContain("%%EOF");
+        fs.writeFileSync(process.env.PLAY_PDF_OUTPUT || path.join(__dirname, "output.pdf"), pdf);
     }, 60000);
 });
