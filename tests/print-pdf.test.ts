@@ -64,7 +64,12 @@ it.each([
     [{ html: '<img src="http://denied.test/image">' }, 403],
     [{ html: '<iframe src="https://unresolved.test/"></iframe>' }, 502],
 ])("propagates destination errors for %p", async (input, status) => {
-    expect((await print(input)).status).toBe(status);
+    const response = await print(input);
+    expect(response.status).toBe(status);
+    expect(response.headers.get("content-type")).toMatch(/^application\/json/);
+    expect(await response.json()).toEqual({
+        message: status === 403 ? "Destination blocked by network policy" : "Destination lookup or connection failed",
+    });
 });
 it("applies the policy to redirects", async () => {
     expect((await print({url: upstream + "/redirect"})).status).toBe(403);
