@@ -1,6 +1,7 @@
 import fs from "fs";
 import path from "path";
 import { spawn, ChildProcess } from "child_process";
+import { once } from "events";
 
 const port = process.env.PORT || "3000";
 const base = `http://127.0.0.1:${port}`;
@@ -26,7 +27,17 @@ beforeAll(async () => {
     throw new Error("PDF service did not become ready");
 }, 20000);
 
-afterAll(() => { server?.kill(); });
+afterAll(async () => {
+    if (!server || server.exitCode !== null || server.signalCode !== null) return;
+    const closed = once(server, "close");
+    server.kill("SIGTERM");
+    const timeout = setTimeout(() => server.kill("SIGKILL"), 2000);
+    try {
+        await closed;
+    } finally {
+        clearTimeout(timeout);
+    }
+});
 
 describe("POST /api/print-pdf", () => {
     it("renders a local HTML fixture as a PDF", async () => {
