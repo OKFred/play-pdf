@@ -74,3 +74,12 @@ it.each([
 it("applies the policy to redirects", async () => {
     expect((await print({url: upstream + "/redirect"})).status).toBe(403);
 });
+
+it("does not contact any DNS answer when the same host also resolves into the blacklist", async () => {
+    const target = new URL(upstream);
+    target.hostname = "denied.test";
+    const allowedUpstreamRequests = seenHosts.length;
+    const response = await print({ url: target.toString() });
+    expect(response.status).toBe(403);
+    expect(seenHosts).toHaveLength(allowedUpstreamRequests);
+});
