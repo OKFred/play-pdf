@@ -1,56 +1,71 @@
-import fs from "fs";
-import path from "path";
-import { spawn, ChildProcess } from "child_process";
-import treeKill from "tree-kill";
-let serverProcess: ChildProcess | undefined;
+import http from "node:http";
+import { AddressInfo } from "node:net";
+import { createPolicy } from "../src/policy";
+import type { createApp as appType } from "../src/index";
 
-beforeAll((done) => {
-    serverProcess = spawn("pnpm", ["run", "dev"], {
-        cwd: path.resolve(__dirname, ".."),
-        shell: true,
-        stdio: "inherit",
+const createApp: typeof appType = require("../dist/index").createApp;
+// Use the built policy too, so the exported EgressError has the same class identity.
+const policy: typeof createPolicy = require("../dist/policy").createPolicy;
+let fixture: http.Server, api: http.Server;
+let origin: string, upstream: string;
+let seenHosts: string[] = [];
+
+async function listen(server: http.Server) {
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+    return (server.address() as AddressInfo).port;
+}
+async function close(server: http.Server) {
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+}
+
+beforeAll(async () => {
+    fixture = http.createServer((req, res) => {
+        seenHosts.push(req.headers.host || "");
+        if (req.url === "/redirect") {
+            res.writeHead(302, { location: "http://denied.test/image" }).end();
+        } else {
+            res.writeHead(200, { "content-type": "text/html" }).end("<h1>Local fixture</h1>");
+        }
     });
-    // 等待服务启动，建议实际项目用更健壮的端口探测
-    setTimeout(done, 6000);
-}, 20000);
-
-afterAll(() => {
-    if (serverProcess && serverProcess.pid) {
-        treeKill(serverProcess.pid, 'SIGKILL');
-    }
+    upstream = "http://allowed.test:" + await listen(fixture);
+    const application = createApp(policy({ IPV4_CIDR_BLACKLIST: "192.0.2.0/24", IPV6_CIDR_BLACKLIST: "2001:db8::/32" },
+        async host => {
+            if (host === "allowed.test") return ["127.0.0.1"];
+            if (host === "denied.test") return ["127.0.0.1", "2001:db8::20"];
+            if (host === "denied4.test") return ["192.0.2.5"];
+            return [];
+        }));
+    api = http.createServer(application);
+    origin = "http://127.0.0.1:" + await listen(api);
 });
 
-describe("POST /api/print-pdf", () => {
-    it("should return a PDF file", async () => {
-        const url = "http://localhost:3000/api/print-pdf";
-        const data = {
-            url: "https://163.com", // 使用更可靠的测试页面
-            storageState: {}, // 可根据实际情况填写
-        };
-        const outputPath = path.join(__dirname, "output.pdf");
-        let response;
-        try {
-            const controller = new AbortController();
-            const timeout = setTimeout(() => controller.abort(), 60000);
-            response = await fetch(url, {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify(data),
-                signal: controller.signal,
-            });
-            clearTimeout(timeout);
-        } catch (err) {
-            if (err && typeof err === "object" && "message" in err) {
-                throw new Error("请求超时或失败: " + (err as any).message);
-            } else {
-                throw new Error("请求超时或失败: " + String(err));
-            }
-        }
-        expect(response.status).toBe(200);
-        expect(response.headers.get("content-type")).toBe("application/pdf");
-        const buffer = Buffer.from(await response.arrayBuffer());
-        fs.writeFileSync(outputPath, buffer);
-        const stats = fs.statSync(outputPath);
-        expect(stats.size).toBeGreaterThan(0);
-    }, 60000);
+afterAll(async () => { if(api) await close(api); if(fixture) await close(fixture); });
+jest.setTimeout(60000);
+
+async function print(input: object) {
+    return fetch(origin + "/api/print-pdf", { method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify(input) });
+}
+it("pins the connection to the fixture address, preserves Host and returns a PDF", async () => {
+    const response = await print({ url: upstream + "/allowed", storageState: {} });
+    expect(response.status).toBe(200);
+    expect(Buffer.from(await response.arrayBuffer()).subarray(0, 5).toString()).toBe("%PDF-");
+    expect(seenHosts).toContain(new URL(upstream).host);
+});
+it("renders inline screenshot content without external resources", async () => {
+    const response = await print({ html: "<h1>Inline fixture</h1>", cssSelector: "h1", useA4: true });
+    expect(response.status).toBe(200);
+    expect(response.headers.get("content-type")).toBe("application/pdf");
+});
+it.each([
+    [{ url: "https://denied4.test/" }, 403],
+    [{ url: "http://denied.test/" }, 403],
+    [{ html: '<img src="http://denied.test/image">' }, 403],
+    [{ html: '<iframe src="https://unresolved.test/"></iframe>' }, 502],
+])("propagates destination errors for %p", async (input, status) => {
+    expect((await print(input)).status).toBe(status);
+});
+it("applies the policy to redirects", async () => {
+    expect((await print({url: upstream + "/redirect"})).status).toBe(403);
 });

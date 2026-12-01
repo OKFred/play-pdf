@@ -1,10 +1,40 @@
 import express from "express";
-import { chromium } from "playwright";
+import { fork } from "node:child_process";
+import { readFileSync } from "node:fs";
+import path from "node:path";
+import { createPolicy, EgressError, Policy } from "./policy";
+import { openProxy, firstProxyPort, lastProxyPort } from "./proxy";
+import type { RenderInput } from "./render";
 import swaggerJsdoc from "swagger-jsdoc";
 import swaggerUi from "swagger-ui-express";
 
+function renderWorker(job: RenderInput): Promise<Buffer> {
+    return new Promise((resolve, reject) => {
+        const isolated = process.env.PDF_WORKER_ISOLATED === "1";
+        const worker = fork(path.join(__dirname, "render" + path.extname(__filename)), [], {
+            serialization: "advanced",
+            stdio: ["ignore", "ignore", "ignore", "ipc"],
+            ...(isolated ? { uid: 12345, gid: 12345, env: {
+                PATH: process.env.PATH, HOME: "/tmp", LANG: process.env.LANG,
+                PLAYWRIGHT_BROWSERS_PATH: process.env.PLAYWRIGHT_BROWSERS_PATH,
+            }} : {}),
+        });
+        worker.once("error", reject);
+        worker.once("exit", () => reject(new Error("Renderer stopped")));
+        worker.once("message", (result: { pdf?: Buffer }) => {
+            if (result.pdf) resolve(result.pdf);
+            else reject(new Error("Failed to render PDF"));
+        });
+        worker.send(job);
+    });
+}
+
+export function createApp(policy: Policy): express.Express {
 const app = express();
-const port = process.env.PORT || 3000;
+const revision = readFileSync(path.join(__dirname, "../build-revision.txt"), "utf8").trim();
+if (/^[0-9a-f]{40}$/.test(revision)) {
+    app.use((_req, res, next) => { res.set("X-One-Dev-Revision", revision); next(); });
+}
 
 // Swagger/OpenAPI 3.1 配置
 const swaggerOptions = {
@@ -98,6 +128,10 @@ app.use(express.json({ limit: "2mb" }));
  *               properties:
  *                 message:
  *                   type: string
+ *       403:
+ *         description: A destination matched the configured network policy.
+ *       502:
+ *         description: Destination lookup or connection failed.
  *       500:
  *         description: 生成PDF失败
  *         content:
@@ -132,98 +166,17 @@ app.post("/api/print-pdf", async (req, res) => {
         }
     }
 
-    const browser = await chromium.launch({
-        args: [
-            "--window-size=1920,1080", // 设置初始窗口大小
-            "--disable-blink-features=AutomationControlled", // anti-antibot
-        ],
-    });
-    const context = await browser.newContext({ storageState });
-    const page = await context.newPage();
-    await page.setViewportSize({ width: 1920, height: 1080 });
-
+    if (storageState != null && (typeof storageState !== "object" || Array.isArray(storageState))) {
+        return res.status(400).json({ message: "storageState must be an object" });
+    }
     try {
-        console.log(html ? "Generating PDF from HTML content" : `Generating PDF for URL: ${url}`);
-
-        if (html) {
-            // 如果提供了 HTML 内容，直接设置页面内容
-            await page.setContent(html, { waitUntil: "domcontentloaded" });
-        } else {
-            // 否则访问 URL
-            await page.goto(url, { waitUntil: "domcontentloaded" });
-        }
-
-        await new Promise((r) => setTimeout(r, 5000)); // 等待额外的5秒，确保页面完全加载
-
+        const session = await openProxy(policy);
         let pdfBuffer: Buffer;
-        if (useScreenshot) {
-            let screenshotBuffer: Buffer;
-            if (cssSelector) {
-                // 只截取第一个匹配的元素
-                const elementHandle = await page.$(cssSelector);
-                if (!elementHandle) {
-                    throw new Error(`Selector '${cssSelector}' not found on page`);
-                }
-                screenshotBuffer = await elementHandle.screenshot();
-                await elementHandle.dispose();
-            } else {
-                // 全页截图
-                screenshotBuffer = await page.screenshot({ fullPage: true });
-            }
-            const base64Img = screenshotBuffer.toString("base64");
-            const dataUrl = `data:image/png;base64,${base64Img}`;
-
-            // 2. 新建页面，插入图片
-            const imgPage = await context.newPage();
-            const html = `<html><body style=\"margin:0;padding:0;\"><img id='simg' src='${dataUrl}' style='width:100%;height:auto;display:block;'/></body></html>`;
-            await imgPage.setContent(html, { waitUntil: "load" });
-
-            // 3. 获取图片原始尺寸（通过页面js）
-            const { imgWidth, imgHeight } = await imgPage.evaluate(() => {
-                return new Promise<{ imgWidth: number; imgHeight: number }>((resolve) => {
-                    const img = document.getElementById("simg") as HTMLImageElement;
-                    if (img && img.complete) {
-                        resolve({ imgWidth: img.naturalWidth, imgHeight: img.naturalHeight });
-                    } else if (img) {
-                        img.onload = () => {
-                            resolve({ imgWidth: img.naturalWidth, imgHeight: img.naturalHeight });
-                        };
-                    } else {
-                        resolve({ imgWidth: 1920, imgHeight: 1080 });
-                    }
-                });
-            });
-
-            // 4. 设置PDF参数
-            let pdfConfigObj = {
-                printBackground: true,
-                displayHeaderFooter: false,
-            } as Parameters<typeof page.pdf>[0];
-            if (useA4) {
-                pdfConfigObj = { ...pdfConfigObj, format: "A4" };
-            } else {
-                // 用图片原始尺寸
-                pdfConfigObj = {
-                    ...pdfConfigObj,
-                    width: `${imgWidth}px`,
-                    height: `${imgHeight}px`,
-                };
-            }
-            pdfBuffer = await imgPage.pdf(pdfConfigObj);
-            await imgPage.close();
-        } else {
-            let pdfConfigObj = {
-                printBackground: true,
-                displayHeaderFooter: true,
-            } as Parameters<typeof page.pdf>[0];
-            if (useA4) {
-                pdfConfigObj = { ...pdfConfigObj, format: "A4" };
-            } else {
-                pdfConfigObj = { ...pdfConfigObj, width: "1920px" };
-            }
-            pdfBuffer = await page.pdf(pdfConfigObj);
+        try {
+            pdfBuffer = await renderWorker({ url, html, storageState, cssSelector, useScreenshot, useA4, proxy: session.proxy });
+        } finally {
+            await session.finish();
         }
-
         res.set({
             "Content-Type": "application/pdf",
             "Content-Disposition": 'attachment; filename="output.pdf"',
@@ -231,11 +184,8 @@ app.post("/api/print-pdf", async (req, res) => {
         });
         res.send(pdfBuffer);
     } catch (err) {
-        console.error("Failed to generate PDF:", err);
-        const errorMessage = err instanceof Error ? err.message : String(err);
-        res.status(500).json({ message: `Failed to generate PDF: ${errorMessage}` });
-    } finally {
-        await browser.close();
+        if (err instanceof EgressError) return res.status(err.status).json({ message: err.message });
+        res.status(500).json({ message: "Failed to generate PDF" });
     }
 });
 
@@ -243,6 +193,11 @@ app.all("/", (req, res) => {
     res.send("Play PDF Server is running. Visit /doc for API documentation.");
 });
 
-app.listen(port, () => {
-    console.log(`PDF server listening at http://localhost:${port}`);
-});
+return app;
+}
+
+if (require.main === module) {
+    const port = Number(process.env.PORT || 3000);
+    if (port >= firstProxyPort && port <= lastProxyPort) throw new Error("PORT overlaps the private proxy range");
+    createApp(createPolicy(process.env)).listen(port, () => console.log("PDF server listening on port " + port));
+}

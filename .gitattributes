@@ -1,0 +1,2 @@
+/build-revision.txt export-subst
+*.sh text eol=lf

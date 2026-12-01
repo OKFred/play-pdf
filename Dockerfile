@@ -1,27 +1,17 @@
-# Use Node.js image
-FROM registry.cn-hangzhou.aliyuncs.com/one-registry/node:latest
-
-# 设置工作目录
+FROM node:22-bookworm-slim
+ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright \
+    PORT=3001
 WORKDIR /app
-
-# 复制 package 文件并安装依赖
-COPY package*.json ./
-COPY pnpm-lock.yaml ./
-# 设置国内源
-RUN npm config set registry https://registry.npmmirror.com
-RUN npm install -g pnpm
-# 设置国内源
-RUN pnpm config set registry https://registry.npmmirror.com
-RUN pnpm install
-
-# 复制所有源代码
-COPY . .
+RUN apt-get update && apt-get install -y --no-install-recommends iptables util-linux && rm -rf /var/lib/apt/lists/*
+RUN npm install --global pnpm@10.15.1
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
+RUN pnpm install --frozen-lockfile
+RUN pnpm exec playwright install --with-deps --only-shell chromium && chmod -R a+rX /ms-playwright
+COPY tsconfig.json build-revision.txt ./
+COPY src ./src
 RUN pnpm run build
-
-# 只安装 Chromium 浏览器（Chrome 的开源版本）
-RUN npx playwright install --with-deps chromium
-
+COPY docker/entrypoint.sh /usr/local/bin/play-pdf
+RUN chmod 0755 /usr/local/bin/play-pdf
 EXPOSE 3001
-
-# 执行启动命令
-CMD ["pnpm", "run" ,"start"]
+ENTRYPOINT ["/usr/local/bin/play-pdf"]
+CMD ["node", "dist/index.js"]
