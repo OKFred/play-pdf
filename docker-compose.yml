@@ -1,7 +1,8 @@
 services:
   # 后端API服务
   backend:
-    image: registry.cn-hangzhou.aliyuncs.com/one-registry/play-pdf-server
+    image: ${PLAY_PDF_IMAGE:-registry.cn-hangzhou.aliyuncs.com/one-registry/play-pdf-server}
+    build: .
     container_name: play-pdf-server
     cap_add:
       - NET_ADMIN

@@ -68,9 +68,9 @@ Swagger UI available at http://localhost:3000/doc
 pnpm run test
 ```
 
-The test suite starts the dev server automatically, calls `POST /api/print-pdf`, and saves the result to `tests/output.pdf`.
+The tests use local HTTP and TLS fixtures, OpenSSL, IPv4/IPv6 loopback and Playwright Chromium. They check the generated PDF in memory and verify that denied destinations receive zero connections.
 
-### Build & Start (Production)
+### Build & Start Locally
 
 ```bash
 pnpm run build   # compile TypeScript → dist/
@@ -137,7 +137,7 @@ Returns the raw OpenAPI 3.1 JSON specification.
 ### Build & Run with Docker Compose
 
 ```bash
-docker-compose up -d
+docker compose up --build -d
 ```
 
 The service will be available at `http://localhost:3001`.
@@ -146,10 +146,10 @@ The service will be available at `http://localhost:3001`.
 
 ```bash
 docker build -t play-pdf .
-docker run -p 3001:3001 play-pdf
+docker run --cap-add NET_ADMIN -p 3001:3001 play-pdf
 ```
 
-> The Dockerfile uses the `npmmirror.com` registry mirror and installs only the Chromium browser to keep the image lean.
+The Linux image installs IPv4 and IPv6 output rules for its dedicated renderer UID at startup, then drops the network administration capability. Chromium can reach only the per-render proxy on loopback. The API reserves TCP ports 19305–19404 for these proxies. Use the image entrypoint in production. To smoke-test a built image using only disposable local fixtures, run `bash tests/docker-smoke.sh play-pdf`.
 
 ### Environment Variables
 
@@ -157,6 +157,10 @@ docker run -p 3001:3001 play-pdf
 |----------|---------|-------------|
 | `PORT` | `3000` (dev) / `3001` (Docker) | Port the server listens on |
 | `NODE_ENV` | — | Set to `production` in Docker |
+| `IPV4_CIDR_BLACKLIST` | empty | Comma-separated IPv4 CIDRs, for example `192.0.2.0/24,198.51.100.5/32` |
+| `IPV6_CIDR_BLACKLIST` | empty | Comma-separated IPv6 CIDRs, for example `2001:db8::/32` |
+
+An unset or blank list adds no rules for that family. Whitespace around entries is accepted. A malformed entry or wrong address family stops startup and identifies the variable. IPv4-mapped IPv6 destinations use the IPv4 list. The broker resolves all A and AAAA answers and connects to an approved numeric address while preserving the HTTP Host or the TLS tunnel with its original hostname and certificate checks. The same policy covers page navigation, redirects and HTML subresources. A match returns 403 for the entire render. A failed lookup, empty DNS answer or failed upstream connection returns 502.
 
 ---
 
@@ -165,10 +169,13 @@ docker run -p 3001:3001 play-pdf
 ```
 play-pdf/
 ├── src/
-│   └── index.ts          # Express app + Playwright PDF logic + Swagger docs
+│   ├── index.ts          # HTTP API and Swagger docs
+│   ├── render.ts         # Chromium PDF worker
+│   ├── policy.ts         # DNS and CIDR checks
+│   └── proxy.ts          # HTTP and HTTPS CONNECT proxy
 ├── tests/
 │   ├── print-pdf.test.ts # Jest integration test
-│   └── output.pdf        # Generated test output
+│   └── tunnel.test.ts    # Dual-stack connections and TLS identity
 ├── dist/                 # Compiled JS (after build)
 ├── Dockerfile
 ├── docker-compose.yml

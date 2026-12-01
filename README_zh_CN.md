@@ -68,9 +68,9 @@ Swagger UI available at http://localhost:3000/doc
 pnpm run test
 ```
 
-测试套件会自动启动开发服务器，调用 `POST /api/print-pdf` 接口，并将结果保存到 `tests/output.pdf`。
+测试使用本地 HTTP 与 TLS 服务、OpenSSL、IPv4/IPv6 回环地址及 Playwright Chromium，在内存中检查生成的 PDF，并验证被拒绝的目标收到零个连接。
 
-### 构建与生产启动
+### 本地构建与启动
 
 ```bash
 pnpm run build   # TypeScript 编译 → dist/
@@ -137,7 +137,7 @@ curl -X POST http://localhost:3000/api/print-pdf \
 ### 使用 Docker Compose
 
 ```bash
-docker-compose up -d
+docker compose up --build -d
 ```
 
 服务将在 `http://localhost:3001` 上运行。
@@ -146,10 +146,10 @@ docker-compose up -d
 
 ```bash
 docker build -t play-pdf .
-docker run -p 3001:3001 play-pdf
+docker run --cap-add NET_ADMIN -p 3001:3001 play-pdf
 ```
 
-> Dockerfile 使用 `npmmirror.com` 国内镜像源，并仅安装 Chromium 浏览器以减小镜像体积。
+生产部署使用镜像自带的入口。它先为渲染进程的专用 UID 配置 IPv4、IPv6 出站规则，再撤销网络管理能力。Chromium 仅能连接当前容器中为每次渲染分配的代理。应用保留回环端口 19305–19404。用 `bash tests/docker-smoke.sh play-pdf` 可在一次性隔离网络内验收已构建的镜像。
 
 ### 环境变量
 
@@ -157,6 +157,10 @@ docker run -p 3001:3001 play-pdf
 |------|--------|------|
 | `PORT` | `3000`（开发）/ `3001`（Docker） | 服务监听端口 |
 | `NODE_ENV` | — | Docker 中设为 `production` |
+| `IPV4_CIDR_BLACKLIST` | 空 | 逗号分隔的 IPv4 CIDR，例如 `192.0.2.0/24,198.51.100.5/32` |
+| `IPV6_CIDR_BLACKLIST` | 空 | 逗号分隔的 IPv6 CIDR，例如 `2001:db8::/32` |
+
+变量未设置或为空时，该地址族不增加规则。条目两侧允许空格，错误条目或地址族不符会阻止启动，并指出对应配置项。IPv4 映射的 IPv6 地址按 IPv4 规则判断。代理检查所有 A 和 AAAA 记录，直接连接已核准的数值地址，并保留原始 HTTP Host 或 TLS 隧道的主机名和证书校验。主文档、重定向和 HTML 子资源均执行同一策略。任一目标命中时整单返回 403。DNS 失败、无地址或上游连接失败时返回 502。
 
 ---
 
@@ -165,10 +169,13 @@ docker run -p 3001:3001 play-pdf
 ```
 play-pdf/
 ├── src/
-│   └── index.ts          # Express 应用 + Playwright PDF 逻辑 + Swagger 文档
+│   ├── index.ts          # HTTP API 及 Swagger 文档
+│   ├── render.ts         # Chromium PDF 渲染
+│   ├── policy.ts         # DNS 与 CIDR 校验
+│   └── proxy.ts          # HTTP 与 HTTPS CONNECT 代理
 ├── tests/
 │   ├── print-pdf.test.ts # Jest 集成测试
-│   └── output.pdf        # 测试生成的 PDF 文件
+│   └── tunnel.test.ts    # 双栈连接和 TLS 身份校验
 ├── dist/                 # 编译后的 JS（build 后生成）
 ├── Dockerfile
 ├── docker-compose.yml

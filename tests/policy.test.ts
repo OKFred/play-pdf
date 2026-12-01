@@ -1,6 +1,16 @@
 import { createPolicy } from "../src/policy";
+import { spawnSync } from "node:child_process";
+import path from "node:path";
 
 describe("CIDR policy", () => {
+    it("refuses to start production without the container network setup", () => {
+        const run = spawnSync(process.execPath, [path.join(__dirname, "../dist/index.js")], {
+            env: { ...process.env, NODE_ENV: "production", PDF_WORKER_ISOLATED: "" },
+            encoding: "utf8", timeout: 5000,
+        });
+        expect(run.status).toBe(1);
+        expect(run.stderr).toContain("container entrypoint");
+    });
     it.each([
         ["IPV4_CIDR_BLACKLIST", "10.0.0.0/33"], ["IPV4_CIDR_BLACKLIST", "::1/128"],
         ["IPV6_CIDR_BLACKLIST", "127.0.0.1/32"], ["IPV6_CIDR_BLACKLIST", "::1"],

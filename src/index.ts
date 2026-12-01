@@ -197,7 +197,12 @@ return app;
 }
 
 if (require.main === module) {
+    const policy = createPolicy(process.env);
+    if (process.env.NODE_ENV === "production" &&
+        (process.platform !== "linux" || process.getuid?.() !== 0 || process.env.PDF_WORKER_ISOLATED !== "1")) {
+        throw new Error("Production requires the container entrypoint to install the renderer network policy");
+    }
     const port = Number(process.env.PORT || 3000);
     if (port >= firstProxyPort && port <= lastProxyPort) throw new Error("PORT overlaps the private proxy range");
-    createApp(createPolicy(process.env)).listen(port, () => console.log("PDF server listening on port " + port));
+    createApp(policy).listen(port, () => console.log("PDF server listening on port " + port));
 }

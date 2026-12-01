@@ -12,6 +12,7 @@ COPY src ./src
 RUN pnpm run build
 COPY docker/entrypoint.sh /usr/local/bin/play-pdf
 RUN chmod 0755 /usr/local/bin/play-pdf
+ENV NODE_ENV=production
 EXPOSE 3001
 ENTRYPOINT ["/usr/local/bin/play-pdf"]
 CMD ["node", "dist/index.js"]
